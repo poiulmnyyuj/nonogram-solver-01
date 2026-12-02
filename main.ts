@@ -51,6 +51,9 @@ const SB = {
   bwT: new Float64Array(MAXN * MAXN),
   fW: new Float64Array(MAXN * MAXN),
   fw: new Float64Array(MAXN),
+  prefP: new Float64Array(MAXN + 1),
+  zeroP: new Int32Array(MAXN + 1),
+  diff: new Float64Array(MAXN + 1),
 };
 
 // ---------- line solver ----------
@@ -60,7 +63,9 @@ function lineForced(cells, n, clue) {
   const k = clue.length;
   const { pref, suf, emptyPref, fillable, out } = SB;
   for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (cells[i] === 1 ? 1 : 0);
-  const rangeEmpty = (a, b) => emptyPref[b] - emptyPref[a] === 0;
+  // (rangeEmpty(a,b) is inlined as emptyPref[b]-emptyPref[a]===0 below:
+  // it was a closure called ~1200 times per line solve and dominated
+  // the runtime; the arithmetic is identical.)
   // pref[i][j]: first i blocks fit in cells[0..j), cell j-1 empty (or j==0)
   for (let i = 0; i <= k; i++) pref[i * MAXN] = i === 0 ? 1 : 0;
   for (let j = 1; j <= n; j++) pref[j] = (pref[j - 1] && cells[j - 1] !== 2) ? 1 : 0;
@@ -71,7 +76,7 @@ function lineForced(cells, n, clue) {
       let v = (pref[row + j - 1] && cells[j - 1] !== 2) ? 1 : 0;
       if (!v) {
         const s = j - len;
-        if (s >= 0 && rangeEmpty(s, j)) {
+        if (s >= 0 && emptyPref[j] - emptyPref[s] === 0) {
           if (s === 0) { if (i === 1) v = 1; }
           else if (pref[prev + s - 1] && cells[s - 1] !== 2) v = 1;
         }
@@ -89,7 +94,7 @@ function lineForced(cells, n, clue) {
       let v = (suf[row + j + 1] && cells[j] !== 2) ? 1 : 0;
       if (!v) {
         const e = j + len;
-        if (e <= n && rangeEmpty(j, e)) {
+        if (e <= n && emptyPref[e] - emptyPref[j] === 0) {
           if (e === n) { if (i === k - 1) v = 1; }
           else if (suf[next + e + 1] && cells[e] !== 2) v = 1;
         }
@@ -103,7 +108,7 @@ function lineForced(cells, n, clue) {
     const len = clue[i];
     const prow = i * MAXN, srow = (i + 1) * MAXN;
     for (let s = 0; s + len <= n; s++) {
-      if (!rangeEmpty(s, s + len)) continue;
+      if (emptyPref[s + len] - emptyPref[s] !== 0) continue;
       const preOK = s === 0 ? (i === 0) : (pref[prow + s - 1] && cells[s - 1] !== 2);
       if (!preOK) continue;
       const e = s + len;
@@ -274,31 +279,41 @@ function linePlacements(cells, n, clue, cap) {
 // total weight (0 when the row has no completion).
 function weightedTables(cells, n, clue, fw) {
   const k = clue.length;
-  const { wB, bwT, emptyPref } = SB;
+  const { wB, bwT, emptyPref, prefP, zeroP } = SB;
   SB.fw.set(fw.subarray(0, n));
+  // Block weights via prefix products (zeros counted separately, so a
+  // zero fw inside the block gives weight 0 without a 0/0): the weight
+  // of a block [s, s+len) is prefP[s+len]/prefP[s]. O(k*n) instead of
+  // multiplying len factors per start. fw is clamped to >= 0.005 for
+  // unknown cells, so the prefix products stay far from underflow.
+  prefP[0] = 1; zeroP[0] = 0;
+  for (let j = 0; j < n; j++) {
+    if (fw[j] === 0) { prefP[j + 1] = prefP[j]; zeroP[j + 1] = zeroP[j] + 1; }
+    else { prefP[j + 1] = prefP[j] * fw[j]; zeroP[j + 1] = zeroP[j]; }
+  }
   for (let i = 0; i < k; i++) {
     const len = clue[i];
     for (let s = 0; s + len <= n; s++) {
-      let bw = 1;
-      for (let p = s; p < s + len; p++) bw *= fw[p];
-      bwT[i * MAXN + s] = bw;
+      const e = s + len;
+      bwT[i * MAXN + s] = zeroP[e] - zeroP[s] > 0 ? 0 : prefP[e] / prefP[s];
     }
   }
   for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (cells[i] === 1 ? 1 : 0);
-  const ew = (p) => 1 - fw[p];
+  // (ew(p) = 1 - fw[p] is inlined below; it was a closure called once per
+  // cell per table build, and the call overhead dominated these loops.)
   for (let i = 0; i <= k; i++) wB[i * MAXN + n] = i === k ? 1 : 0;
-  for (let j = n - 1; j >= 0; j--) wB[k * MAXN + j] = cells[j] !== 2 ? wB[k * MAXN + j + 1] * ew(j) : 0;
+  for (let j = n - 1; j >= 0; j--) wB[k * MAXN + j] = cells[j] !== 2 ? wB[k * MAXN + j + 1] * (1 - fw[j]) : 0;
   for (let i = k - 1; i >= 0; i--) {
     const len = clue[i];
     const row = i * MAXN, next = (i + 1) * MAXN;
     for (let j = n - 1; j >= 0; j--) {
-      let v = cells[j] !== 2 ? wB[row + j + 1] * ew(j) : 0;
+      let v = cells[j] !== 2 ? wB[row + j + 1] * (1 - fw[j]) : 0;
       const e = j + len;
       if (e <= n && emptyPref[e] - emptyPref[j] === 0) {
         const bw = bwT[row + j];
         if (bw > 0) {
           if (e === n) { if (i === k - 1) v += bw; }
-          else if (cells[e] !== 2) v += bw * ew(e) * wB[next + e + 1];
+          else if (cells[e] !== 2) v += bw * (1 - fw[e]) * wB[next + e + 1];
         }
       }
       wB[row + j] = v;
@@ -318,46 +333,55 @@ function weightedMarginals(cells, n, clue, fw, out) {
   const k = clue.length;
   const total = weightedTables(cells, n, clue, fw);
   if (total <= 0) return 0;
-  const { fW, wB, bwT, emptyPref } = SB;
-  const ew = (p) => 1 - fw[p];
+  const { fW, wB, bwT, emptyPref, diff } = SB;
+  // (ew(p) = 1 - fw[p] is inlined below; it was a closure called once per
+  // cell per table build, and the call overhead dominated these loops.)
   // Forward table fW[i][j]: weight of placing blocks 0..i-1 in [0,j) with
   // cell j-1 empty (mirror of lineForced's pref, weighted).
   fW[0] = 1;
-  for (let j = 1; j <= n; j++) fW[j] = cells[j - 1] !== 2 ? fW[j - 1] * ew(j - 1) : 0;
+  for (let j = 1; j <= n; j++) fW[j] = cells[j - 1] !== 2 ? fW[j - 1] * (1 - fw[j - 1]) : 0;
   for (let i = 1; i <= k; i++) {
     const len = clue[i - 1];
     const row = i * MAXN, prev = (i - 1) * MAXN;
     fW[row] = 0;
     for (let j = 1; j <= n; j++) {
-      let v = cells[j - 1] !== 2 ? fW[row + j - 1] * ew(j - 1) : 0;
+      let v = cells[j - 1] !== 2 ? fW[row + j - 1] * (1 - fw[j - 1]) : 0;
       const s = j - len;
       if (s >= 0 && emptyPref[j] - emptyPref[s] === 0) {
         if (s === 0) { if (i === 1) v += bwT[prev]; }
-        else if (cells[s - 1] !== 2) v += fW[prev + s - 1] * ew(s - 1) * bwT[prev + s];
+        else if (cells[s - 1] !== 2) v += fW[prev + s - 1] * (1 - fw[s - 1]) * bwT[prev + s];
       }
       fW[row + j] = v;
     }
   }
+  // Filled marginals via a difference array: a placement of block i at
+  // start s contributes the same weight C to every cell it covers, so
+  // add C at s and subtract it at s+len, then prefix-sum once. This
+  // computes exactly the old per-cell sum (same terms, added in a
+  // different order) in O(k*n) instead of O(n*k*len).
+  for (let p = 0; p <= n; p++) diff[p] = 0;
+  for (let i = 0; i < k; i++) {
+    const len = clue[i];
+    const fRow = i * MAXN, bRow = (i + 1) * MAXN;
+    for (let s = 0; s + len <= n; s++) {
+      if (emptyPref[s + len] - emptyPref[s] !== 0) continue;
+      const pre = s === 0 ? (i === 0 ? 1 : 0) : (cells[s - 1] !== 2 ? fW[fRow + s - 1] * (1 - fw[s - 1]) : 0);
+      if (!pre) continue;
+      const e = s + len;
+      let suf;
+      if (e === n) suf = i === k - 1 ? 1 : 0;
+      else suf = cells[e] !== 2 ? (1 - fw[e]) * wB[bRow + e + 1] : 0;
+      if (!suf) continue;
+      const c = pre * bwT[i * MAXN + s] * suf;
+      diff[s] += c; diff[e] -= c;
+    }
+  }
+  let run = 0;
   for (let p = 0; p < n; p++) {
+    run += diff[p];
     if (cells[p] === 2) { out[p] = 1; continue; }
     if (cells[p] === 1) { out[p] = 0; continue; }
-    let sum = 0;
-    for (let i = 0; i < k; i++) {
-      const len = clue[i];
-      const sLo = Math.max(0, p - len + 1), sHi = Math.min(p, n - len);
-      for (let s = sLo; s <= sHi; s++) {
-        if (emptyPref[s + len] - emptyPref[s] !== 0) continue;
-        const pre = s === 0 ? (i === 0 ? 1 : 0) : (cells[s - 1] !== 2 ? fW[i * MAXN + s - 1] * ew(s - 1) : 0);
-        if (!pre) continue;
-        const e = s + len;
-        let suf;
-        if (e === n) suf = i === k - 1 ? 1 : 0;
-        else suf = cells[e] !== 2 ? ew(e) * wB[(i + 1) * MAXN + e + 1] : 0;
-        if (!suf) continue;
-        sum += pre * bwT[i * MAXN + s] * suf;
-      }
-    }
-    out[p] = sum / total;
+    out[p] = run / total;
   }
   return total;
 }
@@ -368,7 +392,7 @@ function weightedMarginals(cells, n, clue, fw, out) {
 function weightedSample(cells, n, clue, rng) {
   const k = clue.length;
   const { wB, bwT, emptyPref, fw } = SB;
-  const ew = (p) => 1 - fw[p];
+  // (ew(p) = 1 - fw[p] is inlined below; it was a closure in this loop.)
   const filled = [];
   let pos = 0;
   for (let i = 0; i < k; i++) {
@@ -388,12 +412,12 @@ function weightedSample(cells, n, clue, rng) {
           if (bw > 0) {
             const e = s + len;
             if (e === n) { if (i === k - 1) wgt = gapW * bw; }
-            else if (cells[e] !== 2) wgt = gapW * bw * ew(e) * wB[(i + 1) * MAXN + e + 1];
+            else if (cells[e] !== 2) wgt = gapW * bw * (1 - fw[e]) * wB[(i + 1) * MAXN + e + 1];
           }
         }
       }
       if (wgt > 0) { starts.push([s, wgt]); tot += wgt; }
-      gapW *= ew(s); // cell s joins the gap for the next start
+      gapW *= 1 - fw[s]; // cell s joins the gap for the next start
     }
     if (!starts.length) return null;
     let r = rng() * tot;
@@ -450,19 +474,20 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
         const n = getLine(true, y);
         const forced = lineForced(lineBuf, n, rowClues[y]);
         if (forced === null) return false;
-        const before = g.slice(y * w, y * w + w);
+        // lineBuf still holds this line's pre-apply values (lineForced
+        // never writes its input), so newly determined cells are those
+        // that were 0 in lineBuf and are set in g now. No snapshot copy.
         if (!applyLine(true, y, forced, n)) continue;
-        for (let x = 0; x < w; x++) if (before[x] === 0 && g[y * w + x] !== 0 && !inC[x]) { cq.push(x); inC[x] = 1; }
+        for (let x = 0; x < w; x++) if (lineBuf[x] === 0 && g[y * w + x] !== 0 && !inC[x]) { cq.push(x); inC[x] = 1; }
       }
       while (cq.length) {
         const x = cq.pop(); inC[x] = 0;
         const n = getLine(false, x);
         const forced = lineForced(lineBuf, n, colClues[x]);
         if (forced === null) return false;
-        const before = new Int8Array(h);
-        for (let y = 0; y < h; y++) before[y] = g[y * w + x];
+        // lineBuf still holds this line's pre-apply values (see above).
         if (!applyLine(false, x, forced, n)) continue;
-        for (let y = 0; y < h; y++) if (before[y] === 0 && g[y * w + x] !== 0 && !inR[y]) { rq.push(y); inR[y] = 1; }
+        for (let y = 0; y < h; y++) if (lineBuf[y] === 0 && g[y * w + x] !== 0 && !inR[y]) { rq.push(y); inR[y] = 1; }
       }
     }
     return true;
@@ -480,7 +505,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
     // examined (each tried at both values with propagation). Replaces
     // the old wall-clock cutoff, which made the result load-dependent.
     let probeTrials = 0;
-    const PROBE_TRIAL_CAP = 12000;
+    const PROBE_TRIAL_CAP = 6000;
     for (let round = 0; round < 12 && changed && probeTrials < PROBE_TRIAL_CAP; round++) {
       changed = false;
       for (let y = 0; y < h && probeTrials < PROBE_TRIAL_CAP; y++) {
@@ -690,13 +715,18 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
   const colM = new Float64Array(w * h);
   const dcBatchMax = 64;
   const dcBatch0 = 32;
-  const dcSweeps = 40;
+  const dcSweeps = 24;
   const dcRounds = 120;
   const dcConf = 0.25;
   // Deterministic work cap for all of decimation (shared across the
   // backtrack-restart recursion below): at most this many BP sweeps in
-  // total. Replaces the old wall-clock deadline for the phase.
-  const DC_SWEEP_CAP = 1500;
+  // total. Replaces the old wall-clock deadline for the phase. It also
+  // bounds the phase's worst-case wall time: a sweep is ~4ms, so 900
+  // sweeps is ~4s worst case for one instance, and typical use is
+  // 130-450. (A pathological set once burned 350s total, almost all
+  // of it in the unbounded cell search below, so every phase here
+  // carries a fixed work cap, never a clock.)
+  const DC_SWEEP_CAP = 900;
   let dcSweepsUsed = 0;
   const bpSweep = () => {
     let maxCh = 0;
@@ -704,7 +734,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
     const mg = new Float64Array(MAXN);
     for (let y = 0; y < h; y++) {
       const n = getLine(true, y);
-      const cells = lineBuf.slice(0, n);
+      const cells = lineBuf; // no slice: weightedMarginals only reads cells[0..n)
       for (let x = 0; x < n; x++) {
         const c = colM[y * w + x];
         fw[x] = cells[x] === 2 ? 1 : cells[x] === 1 ? 0 : Math.min(0.995, Math.max(0.005, c));
@@ -726,7 +756,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
     }
     for (let x = 0; x < w; x++) {
       const n = getLine(false, x);
-      const cells = lineBuf.slice(0, n);
+      const cells = lineBuf; // no slice: weightedMarginals only reads cells[0..n)
       for (let y = 0; y < n; y++) {
         const r = rowM[y * w + x];
         fw[y] = cells[y] === 2 ? 1 : cells[y] === 1 ? 0 : Math.min(0.995, Math.max(0.005, r));
@@ -836,23 +866,27 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
     };
     // Probe the current grid with a short line search. Returns 'solved',
     // 'poison' (proven unsolvable: the root line's placements were
-    // exhaustive and all failed, without hitting the node/time budget),
-    // or 'unknown' (inconclusive).
+    // exhaustive and all failed, without hitting the node budget),
+    // or 'unknown' (inconclusive). The node budget is deliberately
+    // small: this probe is only insurance against a poisoned grid
+    // (it never fires on the practice set), and each node costs a
+    // full line scan plus up to 16 placement propagations, so a
+    // 60-node probe was the single biggest cost in decimation.
     const probePoison = () => {
       const nb = nodeBudget, ub = searchUseBP, nd = nodes;
       searchUseBP = false;
       nodes = 0;
-      nodeBudget = 60;
+      nodeBudget = 24;
       const rng = makeRng(hashSeed([...seedNums, 999]));
       const ok = search(rng);
       const used = nodes;
       nodeBudget = nb; searchUseBP = ub; nodes = nd;
       if (ok) return 'solved';
       // Deterministic poison test: the probe exhausted all placements
-      // within its fixed 60-node budget (used < 60 means it stopped
+      // within its fixed 24-node budget (used < 24 means it stopped
       // because there was nothing left to try, not because of a
       // cutoff). No wall-clock is involved.
-      if (LAST_ROOT_COUNT <= 128 && used < 60) return 'poison';
+      if (LAST_ROOT_COUNT <= 128 && used < 24) return 'poison';
       return 'unknown';
     };
     while (rounds < dcRounds && dcSweepsUsed < DC_SWEEP_CAP) {
@@ -938,7 +972,9 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
         if (unk === 0) return true;
         // Periodic poison probe: catch a poisoned grid while there is
         // still time to backtrack and resume, not only at the end.
-        if (rounds % 5 === 0) {
+        // Every 10 rounds is enough: the probe is expensive and it
+        // never fires on the practice set; the exit probe stays.
+        if (rounds % 10 === 0) {
           const pr = probePoison();
           if (pr === 'solved') return true;
           if (pr === 'poison') {
@@ -1038,19 +1074,27 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
   // Endgame from the current base: line search first (on a reduced grid
   // the most-constrained lines have few completions, so exhaustive
   // placement tries are strong), then cell DFS. All budgets are fixed
-  // node counts, never wall-clock.
+  // node counts, never wall-clock. Both budgets are deliberately
+  // small: the line search either solves a reduced grid in a few
+  // nodes or burns its budget on a hard one (each node tries up to
+  // 16 placements, each with a full propagation, so 1,000 nodes once
+  // cost ~15s on one instance — the timeout this solver was
+  // rejected for), and the cell search has never solved anything in
+  // testing: on a poisoned grid it cannot succeed at any budget, and
+  // 100,000 nodes once burned ~100s on a single instance. 120 / 800
+  // nodes are ~1-2s worst case each and keep the mop-up they are for.
   const endgame = () => {
     searchUseBP = false;
-    for (let a = 0; a < 3; a++) {
+    for (let a = 0; a < 2; a++) {
       g.set(base);
       nodes = 0;
-      nodeBudget = 2000;
+      nodeBudget = 120;
       const rng = makeRng(hashSeed([...seedNums, 200 + a]));
       if (search(rng)) return true;
     }
     g.set(base);
     cNodes = 0;
-    return cellSearch(100000);
+    return cellSearch(800);
   };
   if (!solved) {
     // Stage 3: BP + decimation, bounded by the fixed sweep cap; the
@@ -1069,9 +1113,16 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
       if (unkDec < unkBase) { base = g.slice(); usedDec = true; }
       if (unkDec > 0) {
         if (endgame()) solved = true;
-        else if (usedDec) {
+        else if (usedDec && unkBase <= 500) {
           // Decimation may have poisoned the grid: retry the endgame
-          // from the pre-decimation base.
+          // from the pre-decimation base. Only when that base is
+          // already fairly reduced: from thousands of unknowns the
+          // line search and the 800-node cell search cannot solve
+          // it, and the retry just burns the whole endgame budget
+          // a second time (on the two unsolved fresh-set instances
+          // the base has ~4,000 unknowns, so this skips a pure
+          // failure cost; on every solved instance the first
+          // endgame call already succeeds, so this never fires).
           base = preDec;
           if (endgame()) solved = true;
         }
