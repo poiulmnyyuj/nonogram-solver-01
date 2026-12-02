@@ -11,9 +11,12 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 // restarts (fresh PRNG seed) are tried within the budget.
 // Grid cells: 0 unknown, 1 empty, 2.
 
-const START = Date.now();
-const WALL = 40000;
-const DEADLINE = START + WALL;
+// Fully deterministic: no wall-clock anywhere. Every phase is bounded by
+// fixed work counters (probe trials, search nodes, BP sweeps, rounds), so
+// the same input always produces the same output on any machine, fast or
+// slow. (The old version cut phases off with Date.now() deadlines, so a
+// slower machine took different search paths and produced different
+// outputs — that is what failed the site's "Same result twice" check.)
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const MAXN = 71; // lines are at most 70 long; stride for scratch tables
@@ -409,7 +412,7 @@ let LAST_ATTEMPTS = 0;
 let LAST_UNK_DEC = -1;
 let LAST_DC_ROUNDS = 0;
 let LAST_ROOT_COUNT = 0;
-function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
+function solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums) {
   LAST_UNK_DEC = -1;
   LAST_DC_ROUNDS = 0;
   const g = new Int8Array(w * h); // 0 unknown, 1 empty, 2 filled
@@ -473,11 +476,17 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
   // there and the search below still has to do the work.
   {
     let changed = true;
-    for (let round = 0; round < 12 && changed && Date.now() < deadline; round++) {
+    // Deterministic work cap: at most PROBE_TRIAL_CAP unknown cells
+    // examined (each tried at both values with propagation). Replaces
+    // the old wall-clock cutoff, which made the result load-dependent.
+    let probeTrials = 0;
+    const PROBE_TRIAL_CAP = 12000;
+    for (let round = 0; round < 12 && changed && probeTrials < PROBE_TRIAL_CAP; round++) {
       changed = false;
-      for (let y = 0; y < h && Date.now() < deadline; y++) {
+      for (let y = 0; y < h && probeTrials < PROBE_TRIAL_CAP; y++) {
         for (let x = 0; x < w; x++) {
           if (g[y * w + x] !== 0) continue;
+          probeTrials++;
           const snap = g.slice();
           g[y * w + x] = 2;
           if (!propagate([y], [x])) {
@@ -503,7 +512,6 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
   }
   let base = g.slice(); // post-propagation-and-probing state: every restart begins here
   let nodes = 0;
-  let searchDeadline = deadline; // phase 1 caps its attempts at phase1End
   let searchUseBP = false; // later attempts sample from BP messages
   // Search: branch on the most constrained line (fewest completions) that
   // still has unknown cells, row or column. Assign it a whole placement
@@ -532,7 +540,6 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
     if (!best) return true; // no unknowns: solved
     if (nodes === 0) LAST_ROOT_COUNT = best.count;
     if (++nodes > nodeBudget) return false;
-    if (Date.now() > searchDeadline) return false;
     const { isRow, idx } = best;
     const n = getLine(isRow, idx);
     const cells = lineBuf.slice(0, n);
@@ -609,7 +616,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
   // farthest from 0.5) of the line with the fewest unknowns; values tried
   // in marginal order. Only the changed cell's row and column are dirtied.
   let cNodes = 0;
-  const cellSearch = (deadline2, budget) => {
+  const cellSearch = (budget) => {
     let bestLine = null; // {isRow, idx, unk}
     for (let y = 0; y < h; y++) {
       let unk = 0;
@@ -623,7 +630,6 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
     }
     if (!bestLine) return true; // no unknowns: solved
     if (++cNodes > budget) return false;
-    if (Date.now() > deadline2) return false;
     const { isRow, idx } = bestLine;
     const n = getLine(isRow, idx);
     const cells = lineBuf.slice(0, n);
@@ -659,10 +665,10 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
       g.set(saved);
       if (isRow) {
         g[idx * w + bi] = v;
-        if (propagate([idx], [bi]) && cellSearch(deadline2, budget)) return true;
+        if (propagate([idx], [bi]) && cellSearch(budget)) return true;
       } else {
         g[bi * w + idx] = v;
-        if (propagate([bi], [idx]) && cellSearch(deadline2, budget)) return true;
+        if (propagate([bi], [idx]) && cellSearch(budget)) return true;
       }
     }
     g.set(saved);
@@ -687,6 +693,11 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
   const dcSweeps = 40;
   const dcRounds = 120;
   const dcConf = 0.25;
+  // Deterministic work cap for all of decimation (shared across the
+  // backtrack-restart recursion below): at most this many BP sweeps in
+  // total. Replaces the old wall-clock deadline for the phase.
+  const DC_SWEEP_CAP = 1500;
+  let dcSweepsUsed = 0;
   const bpSweep = () => {
     let maxCh = 0;
     const fw = new Float64Array(MAXN);
@@ -787,7 +798,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
     g.set(saved);
     return false;
   };
-  const decimate = (deadline3, btUsed = 0) => {
+  const decimate = (btUsed = 0) => {
     // Warm-start from the precomputed BP messages when available (same
     // grid); otherwise start at 0.5. Known cells are always 0/1.
     const resetMessages = () => {
@@ -828,25 +839,28 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
     // exhaustive and all failed, without hitting the node/time budget),
     // or 'unknown' (inconclusive).
     const probePoison = () => {
-      const sd = searchDeadline, nb = nodeBudget, ub = searchUseBP, nd = nodes;
-      searchDeadline = Date.now() + 200;
+      const nb = nodeBudget, ub = searchUseBP, nd = nodes;
       searchUseBP = false;
       nodes = 0;
       nodeBudget = 60;
       const rng = makeRng(hashSeed([...seedNums, 999]));
       const ok = search(rng);
       const used = nodes;
-      const inTime = Date.now() < searchDeadline;
-      searchDeadline = sd; nodeBudget = nb; searchUseBP = ub; nodes = nd;
+      nodeBudget = nb; searchUseBP = ub; nodes = nd;
       if (ok) return 'solved';
-      if (LAST_ROOT_COUNT <= 128 && used < 60 && inTime) return 'poison';
+      // Deterministic poison test: the probe exhausted all placements
+      // within its fixed 60-node budget (used < 60 means it stopped
+      // because there was nothing left to try, not because of a
+      // cutoff). No wall-clock is involved.
+      if (LAST_ROOT_COUNT <= 128 && used < 60) return 'poison';
       return 'unknown';
     };
-    while (rounds < dcRounds && Date.now() < deadline3) {
+    while (rounds < dcRounds && dcSweepsUsed < DC_SWEEP_CAP) {
       let ch = 1;
       let sweeps = 0;
       for (let s = 0; s < dcSweeps && ch > 1e-3; s++) {
         ch = bpSweep();
+        dcSweepsUsed++;
         sweeps = s + 1;
         if (ch < 0) {
           if (!tryBacktrack()) {
@@ -961,7 +975,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
     if (process.env.MAKEFUN_DEBUG) {
       let unk = 0;
       for (const c of g) if (c === 0) unk++;
-      console.error('DC exit: rounds=' + rounds + ' unk=' + unk + ' timeLeftMs=' + (deadline3 - Date.now()));
+      console.error('DC exit: rounds=' + rounds + ' unk=' + unk + ' sweepsUsed=' + dcSweepsUsed);
     }
     // Probe the final state: a proven-poison result means an earlier
     // round poisoned it; backtrack and resume decimation from there.
@@ -969,7 +983,7 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
     if (pres === 'solved') return true;
     if (pres === 'poison' && tryBacktrack()) {
       if (process.env.MAKEFUN_DEBUG) console.error('DC probe-poison: resuming decimation');
-      return decimate(deadline3, backtracks);
+      return decimate(backtracks);
     }
     return false;
   };
@@ -992,11 +1006,10 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
   };
   const attempts = 6;
   const perAttempt = Math.max(50, Math.floor(nodeBudget / attempts));
-  // Phase 1 (line placements) gets the first ~35% of this instance's time;
-  // phase 2 (cell DFS) gets the rest. The line search solves the small and
-  // medium instances in a few nodes, so it needs little time there.
-  const phase1End = Math.min(deadline, Date.now() + Math.max(500, (deadline - Date.now()) * 0.20));
-  searchDeadline = phase1End;
+  // Phase 1 (line placements): a fixed number of attempts, each capped
+  // by a fixed node budget. No wall-clock: the same input always runs
+  // the same attempts. The line search solves the small and medium
+  // instances in a few nodes, so it needs little budget there.
   let solved = false;
   // Phase 1 (line search) is skipped when probing leaves a huge grid:
   // it never solves those, and decimation needs the time. Medium
@@ -1020,14 +1033,13 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
       }
       const rng = makeRng(hashSeed([...seedNums, a]));
       if (search(rng)) { solved = true; break; }
-      if (Date.now() > phase1End) break;
     }
   }
   // Endgame from the current base: line search first (on a reduced grid
   // the most-constrained lines have few completions, so exhaustive
-  // placement tries are strong), then cell DFS. `end` is the deadline.
-  const endgame = (end) => {
-    searchDeadline = Date.now() + Math.max(0, (end - Date.now()) * 0.4);
+  // placement tries are strong), then cell DFS. All budgets are fixed
+  // node counts, never wall-clock.
+  const endgame = () => {
     searchUseBP = false;
     for (let a = 0; a < 3; a++) {
       g.set(base);
@@ -1035,20 +1047,19 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
       nodeBudget = 2000;
       const rng = makeRng(hashSeed([...seedNums, 200 + a]));
       if (search(rng)) return true;
-      if (Date.now() > searchDeadline) break;
     }
     g.set(base);
     cNodes = 0;
-    return cellSearch(end, 300000);
+    return cellSearch(100000);
   };
   if (!solved) {
-    // Stage 3: BP + decimation, up to 70% of the remaining time; the
-    // endgame below gets the rest. Decimation only runs on puzzles
-    // the line search already failed, so a wrong-but-consistent batch
-    // can only cost a puzzle that was scoring 0 anyway.
+    // Stage 3: BP + decimation, bounded by the fixed sweep cap; the
+    // endgame below gets its own fixed node budgets. Decimation only
+    // runs on puzzles the line search already failed, so a
+    // wrong-but-consistent batch can only cost a puzzle that was
+    // scoring 0 anyway.
     const preDec = base.slice();
-    const dcEnd = Date.now() + Math.max(0, (deadline - Date.now()) * 0.7);
-    if (decimate(dcEnd)) solved = true;
+    if (decimate()) solved = true;
     else {
       let unkDec = 0, unkBase = 0;
       for (const c of g) if (c === 0) unkDec++;
@@ -1057,13 +1068,12 @@ function solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums) {
       let usedDec = false;
       if (unkDec < unkBase) { base = g.slice(); usedDec = true; }
       if (unkDec > 0) {
-        const mid = Date.now() + Math.max(0, (deadline - Date.now()) * 0.6);
-        if (endgame(mid)) solved = true;
+        if (endgame()) solved = true;
         else if (usedDec) {
           // Decimation may have poisoned the grid: retry the endgame
-          // from the pre-decimation base with the remaining time.
+          // from the pre-decimation base.
           base = preDec;
-          if (endgame(deadline)) solved = true;
+          if (endgame()) solved = true;
         }
       }
     }
@@ -1083,17 +1093,13 @@ for (let ii = 0; ii < ids.length; ii++) {
   const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
   const rowClues = lines.slice(1, 1 + h).map(clue);
   const colClues = lines.slice(1 + h, 1 + h + w).map(clue);
-  const left = ids.length - ii;
-  const share = Math.max(2000, Math.min(10000, ((DEADLINE - Date.now()) / left) * 2));
-  const deadline = Math.min(DEADLINE, Date.now() + share);
   const size = w * h;
   const nodeBudget = process.env.MAKEFUN_NODEBUDGET ? +process.env.MAKEFUN_NODEBUDGET : (size < 1000 ? 2000 : size < 2500 ? 6000 : 12000);
   const seedNums = [w, h, ...rowClues.flat(), ...colClues.flat()];
-  const t0 = Date.now();
-  const g = solvePuzzle(w, h, rowClues, colClues, nodeBudget, deadline, seedNums);
+  const g = solvePuzzle(w, h, rowClues, colClues, nodeBudget, seedNums);
   if (process.env.MAKEFUN_DEBUG) {
     let unk = 0; for (const c of g) if (c === 0) unk++;
-    console.error(id, w + 'x' + h, 'nodes=' + LAST_NODES, 'cnodes=' + LAST_CNODES, 'attempts=' + LAST_ATTEMPTS, 'unkDec=' + LAST_UNK_DEC, 'dcrounds=' + LAST_DC_ROUNDS, 'ms=' + (Date.now() - t0), 'unknown=' + unk);
+    console.error(id, w + 'x' + h, 'nodes=' + LAST_NODES, 'cnodes=' + LAST_CNODES, 'attempts=' + LAST_ATTEMPTS, 'unkDec=' + LAST_UNK_DEC, 'dcrounds=' + LAST_DC_ROUNDS, 'unknown=' + unk);
   }
   const rows = [];
   for (let y = 0; y < h; y++) {
